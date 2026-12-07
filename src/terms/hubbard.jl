@@ -94,8 +94,10 @@ function extract_manifold(manifold::ResolvedOrbitalManifold, projectors, labels)
                                 && orb.n     == manifold.i), labels)
     isempty(proj_indices) && @warn "Projector for $(manifold) not found."
     manifold_labels = labels[proj_indices]
-    manifold_projectors = map(enumerate(projectors)) do (ik, projk)
-        projk[:, proj_indices]
+    # Spin channels share the same projector matrix: slice it only once
+    sliced = IdDict{Any,Any}()
+    manifold_projectors = map(projectors) do projk
+        get!(() -> projk[:, proj_indices], sliced, projk)
     end
     (; manifold_labels, manifold_projectors)
 end
@@ -131,9 +133,19 @@ function (hubbard::Hubbard{T})(basis::AbstractBasis) where {T}
     manifold_data = map(manifold -> extract_manifold(manifold, projs, labels), manifolds)
     manifold_labels = [data.manifold_labels for data in manifold_data]
     projs_matrices = [data.manifold_projectors for data in manifold_data]
-    # Concatenate projectors from all manifolds per each k-point
-    projs_per_kpt = map(1:length(basis.kpoints)) do ik
-        reduce(hcat, map(P -> P[ik], projs_matrices))
+    # Concatenate projectors from all manifolds per each k-point.
+    # Identical inputs (e.g. the spin channels) give the same concatenated matrix.
+    projs_per_kpt = if isempty(projs_matrices)
+        [zeros(complex(eltype(basis)), length(G_vectors(basis, kpt)), 0)
+         for kpt in basis.kpoints]
+    elseif length(projs_matrices) == 1
+        only(projs_matrices)
+    else
+        concatenated = IdDict{Any,Any}()
+        map(1:length(basis.kpoints)) do ik
+            projs_k = Tuple(P[ik] for P in projs_matrices)
+            get!(() -> reduce(hcat, projs_k), concatenated, projs_k)
+        end
     end
     TermHubbard(manifolds, hubbard.U, projs_matrices, projs_per_kpt, manifold_labels)
 end
@@ -162,9 +174,9 @@ end
     filled_occ = filled_occupation(basis.model)
     E = zero(T)
     for (iman, manifold) in enumerate(term.manifolds)
-        for σ in 1:basis.model.n_spin_components, iatom in 1:length(manifold.iatoms)
+        for σ = 1:basis.model.n_spin_components, iatom = 1:length(manifold.iatoms)
             n_II = hubbard_n[iman][σ, iatom, iatom]
-            E += filled_occ * 1/T(2) * term.U[iman] * real(tr(n_II * (I - n_II)))
+            E += filled_occ * 1/T(2) * term.U[iman] * real(tr(n_II) - dot(n_II', n_II))
         end
     end
     D = hubbard_potential_coefficients(term, basis, hubbard_n)
@@ -185,7 +197,7 @@ function hubbard_potential_coefficients(term::TermHubbard, basis::PlaneWaveBasis
     offset = 0
     for (iman, manifold) in enumerate(term.manifolds)
         labels = term.labels[iman]
-        for σ in 1:basis.model.n_spin_components, (idx, iatom) in enumerate(manifold.iatoms)
+        for σ = 1:basis.model.n_spin_components, (idx, iatom) in enumerate(manifold.iatoms)
             n_II = hubbard_n[iman][σ, idx, idx]
             # The columns of P are in label order, not in the order of manifold.iatoms
             proj_range = offset .+ findall(label -> label.iatom == iatom, labels)
@@ -193,7 +205,7 @@ function hubbard_potential_coefficients(term::TermHubbard, basis::PlaneWaveBasis
         end
         offset += length(labels)
     end
-    D
+    [to_device(basis.architecture, Dσ) for Dσ in D]
 end
 
 @timing "forces: hubbard" function compute_forces(term::TermHubbard, basis::PlaneWaveBasis{TT},
@@ -221,12 +233,33 @@ end
             forces[iatom] -= map(1:3) do α
                 ψdPk = dprojectors[ik][iatom][α][:, P_columns]  # ⟨ψ_n|∂P⟩
                 dE_bands = 2 * real.(columnwise_dots(ψdPk', DPψk))
-                basis.kweights[ik] * sum(occupation[ik] .* dE_bands)
+                basis.kweights[ik] * dot(occupation[ik], dE_bands)
             end
         end
     end
     mpi_sum!(forces, basis.comm_kpts)
     symmetrize_forces(basis, forces)
+end
+
+# Order of the projector columns (which are in label order) in terms of manifold.iatoms
+function _hubbard_column_permutation(labels, manifold::ResolvedOrbitalManifold)
+    n_m = 2manifold.l + 1
+    natoms = length(manifold.iatoms)
+    @assert all(label -> label.l == manifold.l, labels) "$(labels)"
+    @assert length(labels) == natoms * n_m
+    perm = Vector{Int}(undef, natoms * n_m)
+    dest = 0
+    for iatom in manifold.iatoms
+        for i = 1:n_m:length(labels)
+            iatom == labels[i].iatom || continue
+            for m = 0:(n_m - 1)
+                dest += 1
+                perm[dest] = i + m
+            end
+        end
+    end
+    @assert dest == length(perm)
+    perm
 end
 
 """
@@ -251,23 +284,33 @@ function compute_hubbard_n(manifold::ResolvedOrbitalManifold,
     filled_occ = filled_occupation(basis.model)
     n_spin = basis.model.n_spin_components
 
-    manifold_atoms = manifold.iatoms
-    natoms = length(manifold_atoms)
-    l = manifold.l
-    projectors = reshape_hubbard_proj(projectors, labels, manifold)
+    natoms = length(manifold.iatoms)
+    n_m = 2manifold.l + 1
+    n_orb = natoms * n_m
+    # Order of the projector columns (label order) in terms of manifold.iatoms
+    perm = _hubbard_column_permutation(labels, manifold)
+    is_identity = perm == 1:n_orb
+
     hubbard_n = Array{Matrix{Complex{T}}}(undef, n_spin, natoms, natoms)
-    for σ in 1:n_spin
-        for idx in 1:natoms, jdx in 1:natoms
-            hubbard_n[σ, idx, jdx] = zeros(Complex{T}, 2l+1, 2l+1)
-            for ik = krange_spin(basis, σ)
-                j_projection = ψ[ik]' * projectors[ik][jdx] # <ψ|ϕJ>
-                i_projection = projectors[ik][idx]' * ψ[ik] # <ϕI|ψ>
-                # Sums over the bands, dividing by filled_occ to deal
-                # with the physical two spin channels separately
-                hubbard_n[σ, idx, jdx] .+= (basis.kweights[ik] * i_projection *
-                                            diagm(occupation[ik]/filled_occ) * j_projection)
-            end
-            hubbard_n[σ, idx, jdx] = mpi_sum(hubbard_n[σ, idx, jdx], basis.comm_kpts)
+    for σ = 1:n_spin
+        # N_all[(I, m), (J, m')] = Σ_k w_k Σ_n f_n <ϕ_Im|ψ_nk> <ψ_nk|ϕ_Jm'>
+        N_all = isempty(ψ) ? zeros(Complex{T}, n_orb, n_orb) :
+                zeros_like(first(ψ), Complex{T}, n_orb, n_orb)
+        for ik = krange_spin(basis, σ)
+            # One matrix product for all atoms of the manifold
+            C_raw = projectors[ik]' * ψ[ik]  # <ϕ|ψ>, n_orb × n_bands
+            C = is_identity ? C_raw : C_raw[perm, :]
+            # Sums over the bands, dividing by filled_occ to deal
+            # with the physical two spin channels separately
+            weights = to_device(basis.architecture,
+                                (basis.kweights[ik] / filled_occ) .* occupation[ik])
+            mul!(N_all, C .* transpose(weights), C', one(Complex{T}), one(Complex{T}))
+        end
+        N_all = to_cpu(mpi_sum(N_all, basis.comm_kpts))
+        for jdx = 1:natoms, idx = 1:natoms
+            r_i = ((idx - 1) * n_m + 1):(idx * n_m)
+            r_j = ((jdx - 1) * n_m + 1):(jdx * n_m)
+            hubbard_n[σ, idx, jdx] = N_all[r_i, r_j]
         end
     end
     symmetrize_hubbard_n(basis.model, manifold, hubbard_n; basis.symmetries)

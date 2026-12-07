@@ -16,9 +16,14 @@ function (::AtomicNonlocal)(basis::PlaneWaveBasis{T}) where {T}
     psp_positions = [model.positions[group] for group in psp_groups]
 
     isempty(psp_groups) && return TermNoop()
+    # The coupling D is the same for all k-points. The projectors P only depend on the
+    # k-point coordinate and its plane-wave sphere, so spin channels share one P.
+    D = build_projection_coefficients(basis, psps, psp_positions)
+    P_cache = IdDict{Any,Any}()
     ops = map(basis.kpoints) do kpt
-        P = build_projection_vectors(basis, kpt, psps, psp_positions)
-        D = build_projection_coefficients(basis, psps, psp_positions)
+        P = get!(P_cache, (kpt.coordinate, kpt.G_vectors)) do
+            build_projection_vectors(basis, kpt, psps, psp_positions)
+        end
         NonlocalOperator(basis, kpt, P, D)
     end
     TermAtomicNonlocal(ops)
@@ -106,10 +111,26 @@ end
 # atoms, l, m are AM quantum numbers and i is running over all projectors for a
 # given l. The matrix is block-diagonal with non-zeros only if A, l and m agree.
 function build_projection_coefficients(basis::PlaneWaveBasis{T}, psps, psp_positions) where {T}
+    n_proj = count_n_proj(psps, psp_positions)
+
+    # Most pseudopotentials couple only projectors with the same (l, m): D is diagonal.
+    # Store it as such, which makes applying the operator much cheaper.
+    if _is_diagonal_nonlocal(psps)
+        diag_coeffs = Vector{T}(undef, n_proj)
+        count = 0
+        for (psp, positions) in zip(psps, psp_positions), _ in positions
+            for l = 0:psp.lmax, _ = -l:l, i = 1:count_n_proj_radial(psp, l)
+                count += 1
+                diag_coeffs[count] = psp.h[l + 1][i, i]
+            end
+        end
+        @assert count == n_proj
+        return Diagonal(to_device(basis.architecture, diag_coeffs))
+    end
+
     # TODO In the current version the proj_coeffs still has a lot of zeros.
     #      One could improve this by storing the blocks as a list or in a
     #      BlockDiagonal data structure
-    n_proj = count_n_proj(psps, psp_positions)
     proj_coeffs = zeros(T, n_proj, n_proj)
 
     count = 0
@@ -122,6 +143,13 @@ function build_projection_coefficients(basis::PlaneWaveBasis{T}, psps, psp_posit
     @assert count == n_proj
 
     to_device(basis.architecture, proj_coeffs)
+end
+
+# Are the coupling matrices of all pseudopotentials diagonal in the projector index?
+function _is_diagonal_nonlocal(psps)
+    all(psps) do psp
+        all(l -> isdiag(psp.h[l + 1]), 0:psp.lmax)
+    end
 end
 
 # Builds the projection coefficient matrix for a single atom
@@ -171,7 +199,12 @@ function build_projection_vectors(basis::PlaneWaveBasis{T}, kpt::Kpoint,
     n_proj = count_n_proj(psps, psp_positions)
     n_G    = length(G_vectors(basis, kpt))
     G_plus_k = Gplusk_vectors(basis, kpt)
-    proj_vectors = zeros_like(G_plus_k, Complex{eltype(psp_positions[1][1])}, n_G, n_proj)
+    G_plus_k_cart = Gplusk_vectors_cart(basis, kpt)
+    PT = promote_type(T, eltype(kpt.coordinate), typeof(unit_cell_volume),
+                      eltype(psp_positions[1][1]))
+    proj_vectors = zeros_like(G_plus_k, Complex{PT}, n_G, n_proj)
+    inv_sqrt_vol = inv(sqrt(unit_cell_volume))
+    structure_factors = zeros_like(G_plus_k, Complex{PT}, n_G)
 
     # Compute the columns of proj_vectors = 1/√Ω \hat proj_i(k+G)
     # Since the proj_i are translates of each others, \hat proj_i(k+G) decouples as
@@ -180,18 +213,16 @@ function build_projection_vectors(basis::PlaneWaveBasis{T}, kpt::Kpoint,
     offset = 0  # offset into proj_vectors
     for (psp, positions) in zip(psps, psp_positions)
         # Compute position-independent form factors
-        G_plus_k_cart = Gplusk_vectors_cart(basis, kpt)
         form_factors = build_projector_form_factors(psp, G_plus_k_cart)
+        n_proj_psp = count_n_proj(psp)
 
         # Combine with structure factors
         for r in positions
             # k+G in this formula can also be G, this only changes an unimportant phase factor
-            structure_factors = map(p -> cis2pi(-dot(p, r)), G_plus_k)
-            @views for iproj = 1:count_n_proj(psp)
-                proj_vectors[:, offset+iproj] .=
-                    structure_factors .* form_factors[:, iproj] ./ sqrt(unit_cell_volume)
-            end
-            offset += count_n_proj(psp)
+            map!(p -> cis2pi(-dot(p, r)) * inv_sqrt_vol, structure_factors, G_plus_k)
+            @views proj_vectors[:, offset+1:offset+n_proj_psp] .=
+                structure_factors .* form_factors
+            offset += n_proj_psp
         end
     end
     @assert offset == n_proj
@@ -292,7 +323,7 @@ function PDPψk(basis, positions, psp_groups, kpt, kpt_minus_q, ψk)
     D = build_projection_coefficients(basis, psp_groups)
     P = build_projection_vectors(basis, kpt, psp_groups, positions)
     P_minus_q = build_projection_vectors(basis, kpt_minus_q, psp_groups, positions)
-    P * (D * P_minus_q' * ψk)
+    P * (D * (P_minus_q' * ψk))
 end
 
 function compute_dynmat_δH(::TermAtomicNonlocal, basis::PlaneWaveBasis{T}, ψ, occupation,

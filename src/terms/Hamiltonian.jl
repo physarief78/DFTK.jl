@@ -22,6 +22,7 @@ end
 struct DftHamiltonianBlock{Tbasis<:PlaneWaveBasis,
                            Tkpoint<:Kpoint,
                            Tlocal<:RealSpaceMultiplication,
+                           Tnonlocal<:Tuple{Vararg{NonlocalOperator}},
                            TdivAgrad<:Union{Nothing,DivAgradOperator},
                            Tscratch} <: HamiltonianBlock
     basis::Tbasis
@@ -31,7 +32,7 @@ struct DftHamiltonianBlock{Tbasis<:PlaneWaveBasis,
     # Individual operators for easy access
     fourier_op::FourierMultiplication
     local_op::Tlocal
-    nonlocal_op::Union{Nothing,NonlocalOperator}
+    nonlocal_ops::Tnonlocal  # All NonlocalOperators (pseudopotential, Hubbard, ...)
     divAgrad_op::TdivAgrad
 
     scratch::Tscratch  # Pre-allocated scratch arrays for fast application
@@ -46,15 +47,14 @@ function HamiltonianBlock(basis, kpoint, operators; scratch=nothing)
 
     n_ops_grouped = length(fourier_ops) + length(real_ops) + length(nonlocal_ops) + length(divAgrad_ops)
     is_dft_ham = (   length(fourier_ops) == 1 && length(real_ops) == 1
-                  && length(nonlocal_ops) < 2 && length(divAgrad_ops) < 2
+                  && length(divAgrad_ops) < 2
                   && n_ops_grouped == length(optimized_operators))
     if is_dft_ham
         scratch = @something scratch _ham_allocate_scratch(basis)
-        nonlocal_op = isempty(nonlocal_ops) ? nothing : only(nonlocal_ops)
         divAgrad_op = isempty(divAgrad_ops) ? nothing : only(divAgrad_ops)
         DftHamiltonianBlock(basis, kpoint, operators,
                             only(fourier_ops), only(real_ops),
-                            nonlocal_op, divAgrad_op, scratch)
+                            Tuple(nonlocal_ops), divAgrad_op, scratch)
     else
         GenericHamiltonianBlock(basis, kpoint, operators, optimized_operators, nothing)
     end
@@ -179,12 +179,12 @@ end
     # Kinetic term
     Hψ .+= H.fourier_op.multiplier .* ψ
 
-    # Apply the nonlocal operator.
-    if !isnothing(H.nonlocal_op)
+    # Apply the nonlocal operators (pseudopotential, Hubbard, ACE exchange, ...)
+    if !isempty(H.nonlocal_ops)
         @timing "nonlocal" begin
-            apply!((; fourier=Hψ, real=nothing),
-                   H.nonlocal_op,
-                   (; fourier=ψ, real=nothing))
+            for op in H.nonlocal_ops
+                apply!((; fourier=Hψ, real=nothing), op, (; fourier=ψ, real=nothing))
+            end
         end
     end
 
