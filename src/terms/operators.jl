@@ -214,7 +214,14 @@ struct NonlocalOperator{T <: Real, PT, DT} <: RealFourierOperator
     D::DT
 end
 function apply!(Hψ, op::NonlocalOperator, ψ)
-    mul!(Hψ.fourier, op.P, (op.D * (op.P' * ψ.fourier)), 1, 1)
+    Pψ = op.P' * ψ.fourier
+    DPψ = if op.D isa Diagonal && promote_type(eltype(op.D), eltype(Pψ)) == eltype(Pψ)
+        # Diagonal coupling: scale in place, avoiding a dense n_proj × n_proj product
+        Pψ .*= op.D.diag
+    else
+        op.D * Pψ
+    end
+    mul!(Hψ.fourier, op.P, DPψ, 1, 1)
 end
 Base.Matrix(op::NonlocalOperator) = op.P * (op.D * op.P')
 

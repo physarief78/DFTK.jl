@@ -167,3 +167,75 @@ end
         @test sum(dir .* ψ_dprojectors[ik][1]) ≈ ψ[ik]' * reference[ik] rtol=1e-6
     end
 end
+
+@testitem "Hubbard and pseudopotential share one fast Hamiltonian block" setup=[TestCases] begin
+    using DFTK
+    using LinearAlgebra
+    using Unitful
+    using UnitfulAtomic
+    silicon = TestCases.silicon
+
+    Si = ElementPsp(:Si, TestCases.pd_lda_family)
+    magnetic_moments = [0.5, -0.5]
+    hubbard = Hubbard(OrbitalManifold(Si, "3P") => 2.0u"eV")
+    model = model_DFT(silicon.lattice, [Si, Si], silicon.positions;
+                      functionals=LDA(), temperature=0.01,
+                      smearing=DFTK.Smearing.Gaussian(), extra_terms=[hubbard],
+                      magnetic_moments)
+    basis = PlaneWaveBasis(model; Ecut=8, kgrid=(2, 2, 2))
+    n_k = length(basis.kpoints) ÷ 2
+    ρ = guess_density(basis, magnetic_moments)
+    hubbard_n = DFTK.guess_hubbard_n(basis)
+    ham = Hamiltonian(basis; ρ, hubbard_n)
+
+    @testset "Block type and consistency with the generic implementation" begin
+        for ik in (1, n_k + 1)
+            block = ham[ik]
+            @test block isa DFTK.DftHamiltonianBlock
+            @test length(block.nonlocal_ops) == 2
+            generic = DFTK.GenericHamiltonianBlock(basis, block.kpoint, block.operators,
+                                                   DFTK.optimize_operators(block.operators),
+                                                   Val(1), nothing)
+            ψk = randn(ComplexF64, length(G_vectors(basis, block.kpoint)), 3)
+            @test block * ψk ≈ generic * ψk atol=1e-12
+        end
+    end
+
+    @testset "Spin channels share projectors and couplings" begin
+        atomic_ops = [only(filter(op -> op.D isa Diagonal, ham[ik].nonlocal_ops))
+                      for ik = 1:length(basis.kpoints)]
+        @test atomic_ops[1].P === atomic_ops[n_k + 1].P
+        @test atomic_ops[1].D === atomic_ops[2].D
+        hubbard_P = [only(filter(op -> !(op.D isa Diagonal), ham[ik].nonlocal_ops)).P
+                     for ik = 1:length(basis.kpoints)]
+        @test hubbard_P[1] === hubbard_P[n_k + 1]
+
+        projectors = DFTK.atomic_orbital_projectors(basis).projectors
+        @test projectors[1] === projectors[n_k + 1]
+        for ik = 1:n_k
+            @test projectors[ik]' * projectors[ik] ≈ I atol=1e-10
+        end
+    end
+
+    @testset "interpolate_kpoint" begin
+        basis_out = PlaneWaveBasis(model; Ecut=10, kgrid=(2, 2, 2))
+        for ik in (1, 2, n_k + 1)
+            kpt_in  = basis.kpoints[ik]
+            kpt_out = basis_out.kpoints[ik]
+            ψ_in = DFTK.random_orbitals(basis, kpt_in, 4)
+            ψ_out = DFTK.interpolate_kpoint(ψ_in, basis, kpt_in, basis_out, kpt_out)
+
+            # Reference: scatter to the full FFT grid and gather
+            n_G = max(length(G_vectors(basis)), length(G_vectors(basis_out)))
+            tmp = zeros(ComplexF64, n_G, 4)
+            tmp[kpt_in.mapping, :] .= ψ_in
+            reference = DFTK.ortho_qr(tmp[kpt_out.mapping, :])
+            @test ψ_out ≈ reference atol=1e-12
+        end
+        # Same plane-wave sphere (other spin channel): the orbitals are only orthonormalized
+        ψ_up = DFTK.random_orbitals(basis, basis.kpoints[1], 4)
+        ψ_down = DFTK.interpolate_kpoint(ψ_up, basis, basis.kpoints[1],
+                                         basis, basis.kpoints[n_k + 1])
+        @test ψ_down ≈ DFTK.ortho_qr(ψ_up) atol=1e-12
+    end
+end

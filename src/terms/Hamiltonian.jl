@@ -25,6 +25,7 @@ struct DftHamiltonianBlock{Tbasis<:PlaneWaveBasis,
                            Tkpoint<:Kpoint,
                            Tlocal<:RealSpaceMultiplication,
                            Tmatrixlocal<:Union{Nothing,MatrixLocalOperator},
+                           Tnonlocal<:Tuple{Vararg{NonlocalOperator}},
                            TdivAgrad<:Union{Nothing,DivAgradOperator},
                            Tcomponents,
                            Tscratch} <: HamiltonianBlock
@@ -36,7 +37,7 @@ struct DftHamiltonianBlock{Tbasis<:PlaneWaveBasis,
     fourier_op::FourierMultiplication
     local_op::Tlocal
     matrix_local_op::Tmatrixlocal
-    nonlocal_op::Union{Nothing,NonlocalOperator}
+    nonlocal_ops::Tnonlocal  # All NonlocalOperators (pseudopotential, Hubbard, ...)
     divAgrad_op::TdivAgrad
     component_count::Tcomponents
 
@@ -54,18 +55,16 @@ function HamiltonianBlock(basis, kpoint, operators; scratch=nothing)
     n_ops_grouped = (length(fourier_ops) + length(real_ops) + length(matrix_ops)
                      + length(nonlocal_ops) + length(divAgrad_ops))
     is_dft_ham = (   length(fourier_ops) == 1 && length(real_ops) == 1
-                  && length(matrix_ops) < 2 && length(nonlocal_ops) < 2
-                  && length(divAgrad_ops) < 2
+                  && length(matrix_ops) < 2 && length(divAgrad_ops) < 2
                   && n_ops_grouped == length(optimized_operators))
     component_count = Val(n_components(basis.model))
     if is_dft_ham
         scratch = @something scratch _ham_allocate_scratch(basis)
         matrix_local_op = isempty(matrix_ops) ? nothing : only(matrix_ops)
-        nonlocal_op = isempty(nonlocal_ops) ? nothing : only(nonlocal_ops)
         divAgrad_op = isempty(divAgrad_ops) ? nothing : only(divAgrad_ops)
         DftHamiltonianBlock(basis, kpoint, operators,
                             only(fourier_ops), only(real_ops),
-                            matrix_local_op, nonlocal_op, divAgrad_op,
+                            matrix_local_op, Tuple(nonlocal_ops), divAgrad_op,
                             component_count, scratch)
     else
         GenericHamiltonianBlock(basis, kpoint, operators, optimized_operators,
@@ -285,9 +284,11 @@ function _mul_dft_hamiltonian!(Hψ::AbstractArray, H::DftHamiltonianBlock,
     end
 
     Hψ_matrix .+= H.fourier_op.multiplier .* ψ_matrix
-    if !isnothing(H.nonlocal_op)
+    if !isempty(H.nonlocal_ops)
         @timing "nonlocal" begin
-            _apply_nonlocal!(Hψ_matrix, H.nonlocal_op, ψ_matrix, H.component_count)
+            for op in H.nonlocal_ops
+                _apply_nonlocal!(Hψ_matrix, op, ψ_matrix, H.component_count)
+            end
         end
     end
     Hψ
@@ -356,10 +357,12 @@ function _mul_dft_hamiltonian!(Hψ::AbstractArray, H::DftHamiltonianBlock,
         @views Hψ_components[σ, :, :] .+= H.fourier_op.multiplier .* ψ_components[σ, :, :]
     end
 
-    # Apply the nonlocal operator.
-    if !isnothing(H.nonlocal_op)
+    # Apply the nonlocal operators (pseudopotential, Hubbard, ACE exchange, ...)
+    if !isempty(H.nonlocal_ops)
         @timing "nonlocal" begin
-            _apply_nonlocal!(Hψ_matrix, H.nonlocal_op, ψ_matrix, H.component_count)
+            for op in H.nonlocal_ops
+                _apply_nonlocal!(Hψ_matrix, op, ψ_matrix, H.component_count)
+            end
         end
     end
 
