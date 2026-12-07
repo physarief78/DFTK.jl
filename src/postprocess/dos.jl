@@ -157,7 +157,31 @@ function atomic_orbital_projectors(basis::PlaneWaveBasis;
                                    isonmanifold = l -> true,
                                    positions = basis.model.positions)
     (; orbitals, labels) = _atomic_orbitals_nonorthogonal(basis; isonmanifold, positions)
-    (; projectors=ortho_lowdin.(orbitals), labels)
+    # Spin channels share the same orbital matrix object: orthogonalize it only once
+    lowdin_cache = IdDict{Any,Any}()
+    projectors = map(orbitals) do orbital
+        get!(() -> ortho_lowdin(orbital), lowdin_cache, orbital)
+    end
+    (; projectors, labels)
+end
+
+# Indices of the k-points sharing both coordinate and plane-wave sphere (e.g. the two
+# spin channels of the same k-point). Returns the unique k-points and for each input
+# k-point the index of its unique representative.
+function _unique_kpoints(kpoints)
+    unique_kpoints = eltype(kpoints)[]
+    kpoint_to_unique = Vector{Int}(undef, length(kpoints))
+    for (ik, kpt) in enumerate(kpoints)
+        iunique = findfirst(unique_kpoints) do ref
+            ref.coordinate === kpt.coordinate && ref.G_vectors === kpt.G_vectors
+        end
+        if isnothing(iunique)
+            push!(unique_kpoints, kpt)
+            iunique = length(unique_kpoints)
+        end
+        kpoint_to_unique[ik] = iunique
+    end
+    (; unique_kpoints, kpoint_to_unique)
 end
 
 # Non-orthogonalized atomic orbitals, i.e. `atomic_orbital_projectors` before the Löwdin step.
@@ -165,14 +189,10 @@ function _atomic_orbitals_nonorthogonal(basis::PlaneWaveBasis{T};
                                         isonmanifold=l -> true,
                                         positions=basis.model.positions,
                                         kpoints=basis.kpoints) where {T}
-    G_plus_k_all = [Gplusk_vectors(basis, kpt) for kpt in kpoints]
-    G_plus_k_all_cart = [map(recip_vector_red_to_cart(basis.model), gpk) 
-                         for gpk in G_plus_k_all]
-
-    PT = promote_type(T, eltype(first(kpoints).coordinate))
-    projectors = [Matrix{Complex{PT}}(undef, length(G_plus_k), 0)
-                  for G_plus_k in G_plus_k_all]
+    # First pass: select the orbitals and fix their column ranges and labels.
     labels = []
+    blocks = [NamedTuple[] for _ in basis.model.atoms]  # (; psp, n, l, columns) per atom
+    n_orbitals = 0
     for (iatom, atom) in enumerate(basis.model.atoms)
         psp = atom.psp
         @assert count_n_pswfc(psp) > 0 # We need this to check if we have any atomic orbital projector
@@ -181,21 +201,55 @@ function _atomic_orbitals_nonorthogonal(basis::PlaneWaveBasis{T};
             if !isonmanifold((; iatom, atom.species, label))
                 continue
             end
-            fun(p) = eval_psp_pswfc_fourier(psp, n, l, p)
-            form_factors_l = build_form_factors(fun, l, G_plus_k_all_cart)
-            for ik in 1:length(G_plus_k_all_cart)
-               structure_factor = [cis2pi(-dot(positions[iatom], p)) for p in G_plus_k_all[ik]]
-               projectors[ik] = hcat(projectors[ik], 
-                                     form_factors_l[ik] .* structure_factor 
-                                      ./ sqrt(basis.model.unit_cell_volume))
-            end
+            push!(blocks[iatom], (; psp, n, l, columns=n_orbitals .+ (1:2l+1)))
+            n_orbitals += 2l + 1
             for m in -l:l
                 push!(labels, (; iatom, atom.species, n, l, m, label))
             end
         end
     end
 
-    (; orbitals=projectors, labels)
+    # Element type, promoted to support differentiation with respect to k and positions.
+    PT = promote_type(T, typeof(basis.model.unit_cell_volume))
+    isempty(kpoints) || (PT = promote_type(PT, eltype(first(kpoints).coordinate)))
+    isempty(positions) || (PT = promote_type(PT, eltype(first(positions))))
+
+    # Spin channels share the same orbitals: only build them once per unique k-point.
+    (; unique_kpoints, kpoint_to_unique) = _unique_kpoints(kpoints)
+    G_plus_k_all = [Gplusk_vectors(basis, kpt) for kpt in unique_kpoints]
+    G_plus_k_all_cart = [map(recip_vector_red_to_cart(basis.model), gpk)
+                         for gpk in G_plus_k_all]
+
+    # Form factors only depend on the pseudopotential and (n, l), not on the atom.
+    form_factors = IdDict{Any,Any}()
+    for atom_blocks in blocks, (; psp, n, l) in atom_blocks
+        get!(form_factors, (psp, n, l)) do
+            fun(p) = eval_psp_pswfc_fourier(psp, n, l, p)
+            build_form_factors(fun, l, G_plus_k_all_cart)
+        end
+    end
+
+    inv_sqrt_volume = inv(sqrt(basis.model.unit_cell_volume))
+    orbitals_unique = map(enumerate(G_plus_k_all)) do (iunique, G_plus_k)
+        orbitals_k = Matrix{Complex{PT}}(undef, length(G_plus_k), n_orbitals)
+        structure_factor = Vector{Complex{PT}}(undef, length(G_plus_k))
+        for (iatom, atom_blocks) in enumerate(blocks)
+            isempty(atom_blocks) && continue
+            for (iG, p) in enumerate(G_plus_k)
+                structure_factor[iG] = cis2pi(-dot(positions[iatom], p)) * inv_sqrt_volume
+            end
+            for (; psp, n, l, columns) in atom_blocks
+                form_factors_k = form_factors[(psp, n, l)][iunique]
+                for (icol, column) in enumerate(columns)
+                    @views orbitals_k[:, column] .= form_factors_k[:, icol] .*
+                                                    structure_factor
+                end
+            end
+        end
+        orbitals_k
+    end
+
+    (; orbitals=orbitals_unique[kpoint_to_unique], labels)
 end
 
 """

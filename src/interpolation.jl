@@ -74,7 +74,7 @@ function interpolate_density!(ρ_out::AbstractArray{T, 3}, ρ_in::AbstractArray{
     itp = interpolate(ρ_in, BSpline(Quadratic(Interpolations.Periodic(OnCell()))))
     sitp = scale(itp, axes_in...)
     interpolator = extrapolate(sitp, Periodic())
-    for i = 1:grid_out[1], j = 1:grid_out[2], k = 1:grid_out[3]
+    @inbounds for k = 1:grid_out[3], j = 1:grid_out[2], i = 1:grid_out[1]
         ρ_out[i, j, k] = interpolator((i-1)/grid_out[1],
                                       (j-1)/grid_out[2],
                                       (k-1)/grid_out[3])
@@ -89,6 +89,15 @@ function interpolate_density!(ρ_out::AbstractArray{T, 4}, ρ_in::AbstractArray{
     ρ_out
 end
 
+"""
+For each plane wave `j` of `kpoint_out`, the index of the same plane wave in `kpoint_in`
+(`0` if it is absent there). Avoids a scratch array of the size of the full FFT grid.
+"""
+function _kpoint_mapping_indices(kpoint_in::Kpoint, kpoint_out::Kpoint)
+    map(kpoint_out.mapping) do index
+        get(kpoint_in.mapping_inv, index, 0)
+    end
+end
 
 """
 Interpolate some data from one ``k``-point to another. The interpolation is fast, but not
@@ -103,15 +112,29 @@ function interpolate_kpoint(data_in::AbstractVecOrMat,
     end
     @assert length(G_vectors(basis_in, kpoint_in)) == size(data_in, 1)
 
+    if kpoint_in.mapping === kpoint_out.mapping || kpoint_in.mapping == kpoint_out.mapping
+        # Same plane-wave sphere (e.g. other spin channel at the same k-point)
+        return ortho_qr(data_in isa AbstractMatrix ? copy(data_in) :
+                        reshape(copy(data_in), :, 1))
+    end
+
     n_bands  = size(data_in, 2)
     n_Gk_out = length(G_vectors(basis_out, kpoint_out))
-    data_out = similar(data_in, n_Gk_out, n_bands) .= 0
+    data_out = similar(data_in, n_Gk_out, n_bands)
+    idx_in = _kpoint_mapping_indices(kpoint_in, kpoint_out)
 
-    max_nG = max(length(G_vectors(basis_in)), length(G_vectors(basis_out)))
-    tmp = similar(data_in, max_nG, n_bands) .= 0
-
-    tmp[kpoint_in.mapping, :] .= data_in
-    data_out .= @view tmp[kpoint_out.mapping, :]
+    if data_in isa Array && data_out isa Array
+        @inbounds for b = 1:n_bands, j = 1:n_Gk_out
+            i = idx_in[j]
+            data_out[j, b] = iszero(i) ? zero(eltype(data_out)) : data_in[i, b]
+        end
+    else
+        fill!(data_out, 0)
+        nz = findall(!iszero, idx_in)
+        nz_out = to_device(basis_out.architecture, nz)
+        nz_in  = to_device(basis_in.architecture, idx_in[nz])
+        @views data_out[nz_out, :] .= data_in[nz_in, :]
+    end
     ortho_qr(data_out)  # Re-orthogonalize and renormalize
 end
 
@@ -121,18 +144,42 @@ function interpolate_kpoint(data_in::AbstractMatrix,
                             basis_out::PlaneWaveBasis, kpoint_out::Kpoint,
                             ::Val{C}) where {C}
     C == 1 && return interpolate_kpoint(data_in, basis_in, kpoint_in,
-                                       basis_out, kpoint_out)
+                                        basis_out, kpoint_out)
     n_Gk_in = length(G_vectors(basis_in, kpoint_in))
     @assert size(data_in, 1) == C * n_Gk_in
+    if kpoint_in == kpoint_out
+        return copy(data_in)
+    end
+    if kpoint_in.mapping === kpoint_out.mapping || kpoint_in.mapping == kpoint_out.mapping
+        return ortho_qr(copy(data_in))
+    end
+
     n_bands = size(data_in, 2)
-    data_components = reshape(data_in, C, n_Gk_in, n_bands)
-
-    max_nG = max(length(G_vectors(basis_in)), length(G_vectors(basis_out)))
-    tmp = similar(data_in, C, max_nG, n_bands)
-    fill!(tmp, 0)
-    tmp[:, kpoint_in.mapping, :] .= data_components
-
     n_Gk_out = length(G_vectors(basis_out, kpoint_out))
-    data_out = copy(@view tmp[:, kpoint_out.mapping, :])
+    data_components = reshape(data_in, C, n_Gk_in, n_bands)
+    data_out = similar(data_in, C, n_Gk_out, n_bands)
+    idx_in = _kpoint_mapping_indices(kpoint_in, kpoint_out)
+
+    if data_in isa Array && data_out isa Array
+        z = zero(eltype(data_out))
+        @inbounds for b = 1:n_bands, j = 1:n_Gk_out
+            i = idx_in[j]
+            if iszero(i)
+                for c = 1:C
+                    data_out[c, j, b] = z
+                end
+            else
+                for c = 1:C
+                    data_out[c, j, b] = data_components[c, i, b]
+                end
+            end
+        end
+    else
+        fill!(data_out, 0)
+        nz = findall(!iszero, idx_in)
+        nz_out = to_device(basis_out.architecture, nz)
+        nz_in  = to_device(basis_in.architecture, idx_in[nz])
+        @views data_out[:, nz_out, :] .= data_components[:, nz_in, :]
+    end
     ortho_qr(reshape(data_out, C * n_Gk_out, n_bands))
 end
